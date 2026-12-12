@@ -262,3 +262,78 @@ async fn controller_customization_precedes_all_layers() {
     }
     assert_eq!(configured::routes().len(), 1); // custom routes are not inspected
 }
+
+#[controller("/tree", state = AppState, middleware(middleware::from_fn(auth)), openapi(tag = "Tree"))]
+mod tree {
+    use super::{AppState, auth};
+    use axum::middleware;
+
+    #[controller("/branch", middleware(axum::middleware::from_fn(crate::admin)))]
+    pub mod branch {
+        #[controller("/leaf")]
+        pub mod leaf {
+            use crate::Settings;
+            use axum::extract::State;
+            #[get("/", openapi(responses((status = 200, description = "Leaf"))))]
+            async fn index(State(settings): State<Settings>) -> String {
+                settings.0
+            }
+        }
+    }
+    #[cfg(any())]
+    #[controller("/disabled")]
+    mod disabled {
+        #[get("/")]
+        async fn index() -> &'static str {
+            "disabled"
+        }
+    }
+}
+
+#[tokio::test]
+async fn recursive_inline_controllers_inherit_state_and_layers() {
+    let app: Router = Router::<AppState>::new()
+        .service(tree::controller())
+        .with_state(AppState {
+            settings: Settings("leaf".into()),
+        });
+    let path = "/tree/branch/leaf";
+    assert_eq!(
+        call(&app, Method::GET, path, false, false).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(&app, Method::GET, path, true, false).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(&app, Method::GET, path, true, true).await,
+        (StatusCode::OK, "leaf".into())
+    );
+    assert_eq!(
+        call(&app, Method::GET, "/tree/disabled", true, true)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert!(tree::routes().is_empty());
+    assert_eq!(tree::branch::leaf::routes().len(), 1);
+}
+
+#[cfg(feature = "openapi")]
+#[test]
+fn recursive_inline_controller_openapi() {
+    use axum_service_routes::openapi::{self, OpenApiRouter};
+    let direct = tree::openapi();
+    let collected = OpenApiRouter::<AppState>::new(openapi::empty())
+        .service(tree::controller())
+        .into_openapi();
+    for spec in [direct, collected] {
+        let op = spec
+            .paths
+            .get_path_operation("/tree/branch/leaf", utoipa::openapi::path::HttpMethod::Get)
+            .unwrap();
+        assert_eq!(op.tags.as_deref().unwrap(), &["Tree".to_string()]);
+        assert!(!spec.paths.paths.contains_key("/tree/disabled"));
+    }
+}

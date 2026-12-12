@@ -8,6 +8,7 @@ another on the same port. Rustdoc is the authoritative developer documentation.
 | Basic routes, resources and native Axum | `cargo run -p axum-service-routes --example basic` |
 | Stateful resources and middleware | `cargo run -p axum-service-routes --example state_and_middleware` |
 | Controllers, metadata and state | `cargo run -p axum-service-routes --example controllers` |
+| [Native file controllers](native-controller/README.md) | `cargo run --manifest-path examples/native-controller/Cargo.toml` |
 | [OpenAPI](openapi/README.md) | `cargo run --manifest-path examples/openapi/Cargo.toml --bin openapi-consumer` |
 | [WebSockets](websocket/README.md) | `cargo run --manifest-path examples/websocket/Cargo.toml --bin ws` |
 

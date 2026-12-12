@@ -14,7 +14,8 @@ pub mod openapi;
 
 #[cfg(feature = "macros")]
 pub use axum_service_routes_macros::{
-    connect, controller, delete, get, head, options, patch, post, put, route, trace,
+    connect, controller, controller_module, delete, get, head, options, patch, post, put, route,
+    trace,
 };
 
 /// Static declaration metadata, not a runtime registry. Paths are relative to
@@ -119,7 +120,8 @@ pub mod macro_contracts {}
 
 /// Compile-time contracts for controller declarations.
 ///
-/// Controllers require an inline module containing directly attributed handlers.
+/// Controllers require attributed handlers or child controllers. Use the attribute on
+/// inline modules only; separate files use `controller_module!`.
 /// ```compile_fail
 /// use axum_service_routes::controller;
 /// #[controller("/api")]
@@ -167,3 +169,41 @@ pub mod macro_contracts {}
 #[cfg(feature = "macros")]
 #[doc(hidden)]
 pub mod controller_contracts {}
+
+/// Compile-time contracts for token-based native controllers.
+///
+/// The macro emits the controller API directly into the surrounding module.
+/// ```
+/// use axum::{Router, extract::State};
+/// use axum_service_routes::{controller_module, ServiceRouter};
+/// #[derive(Clone)]
+/// struct AppState;
+/// mod chat {
+///     use super::{AppState, State, controller_module};
+///     mod rooms {
+///         use super::{AppState, controller_module};
+///         controller_module! {
+///             ("/rooms", state = AppState);
+///             #[get("/")]
+///             async fn index() -> &'static str { "Rooms" }
+///         }
+///     }
+///     controller_module! {
+///         ("/chat", state = AppState, mounts(rooms));
+///         #[get("/")]
+///         async fn index(_: State<AppState>) -> &'static str { "Chat" }
+///     }
+/// }
+/// fn main() {
+///     let _: Router = Router::<AppState>::new().service(chat::controller()).with_state(AppState);
+///     assert_eq!(chat::routes().len(), 1);
+/// }
+/// ```
+/// An out-of-line module must be declared outside the macro body.
+/// ```compile_fail
+/// use axum_service_routes::controller_module;
+/// controller_module! { ("/chat"); mod rooms; }
+/// ```
+#[cfg(feature = "macros")]
+#[doc(hidden)]
+pub mod native_controller_contracts {}

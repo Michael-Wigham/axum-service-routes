@@ -26,6 +26,7 @@ struct Args {
     middleware: Vec<Expr>,
     name: Option<LitStr>,
     openapi: Option<Vec<syn::Meta>>,
+    mounts: Vec<ControllerMount>,
 }
 
 impl Parse for Args {
@@ -38,6 +39,7 @@ impl Parse for Args {
             middleware: Vec::new(),
             name: None,
             openapi: None,
+            mounts: Vec::new(),
         };
         while !input.is_empty() {
             input.parse::<Token![,]>()?;
@@ -77,6 +79,17 @@ impl Parse for Args {
                     syn::parenthesized!(content in input);
                     let options = Punctuated::<syn::Meta, Token![,]>::parse_terminated(&content)?;
                     args.openapi = Some(options.into_iter().collect());
+                }
+                "mounts" if args.mounts.is_empty() => {
+                    let content;
+                    syn::parenthesized!(content in input);
+                    args.mounts =
+                        Punctuated::<ControllerMount, Token![,]>::parse_terminated(&content)?
+                            .into_iter()
+                            .collect();
+                    if args.mounts.is_empty() {
+                        return Err(Error::new(key.span(), "mounts(...) cannot be empty"));
+                    }
                 }
                 "methods" if args.methods.is_empty() => {
                     let content;
@@ -129,7 +142,14 @@ fn expand(args: Args, mut function: ItemFn, fixed: Option<&str>) -> Result<Token
         middleware,
         name: route_name,
         openapi,
+        mounts,
     } = args;
+    if !mounts.is_empty() {
+        return Err(Error::new(
+            path.span(),
+            "mounts(...) is only supported by controllers",
+        ));
+    }
     let raw_path = path.value();
     if !raw_path.starts_with('/') {
         return Err(Error::new(path.span(), "route path must start with '/'"));
@@ -370,6 +390,7 @@ fn expand_openapi(
         quote! {
             /// Generate an OpenAPI fragment for this handler (relative path).
             pub fn openapi() -> #runtime::__private::utoipa::openapi::OpenApi {
+                #[allow(unused_mut)]
                 let mut spec = #runtime::openapi::empty();
                 #({
                     #[derive(::utoipa::OpenApi)]
@@ -437,6 +458,30 @@ pub fn route(attr: TokenStream, item: TokenStream) -> TokenStream {
 mod tests {
     use super::*;
     #[test]
+    fn native_controller_input_and_mounts() {
+        let input: NativeControllerInput = syn::parse_str(
+            r#"
+            ("/chat", state = crate::AppState, mounts(rooms, #[cfg(any())] absent));
+            #[get("/")] async fn index() -> &'static str { "OK" }
+        "#,
+        )
+        .unwrap();
+        assert_eq!(input.args.mounts.len(), 2);
+        assert_eq!(input.args.mounts[1].cfg.len(), 1);
+        assert_eq!(input.items.len(), 1);
+        assert!(syn::parse_str::<NativeControllerInput>(r#"("/chat", mounts());"#).is_err());
+    }
+    #[test]
+    fn outlined_module_requires_native_controller() {
+        let args: ControllerArgs = syn::parse_str(r#""/chat""#).unwrap();
+        let module: ItemMod = syn::parse_quote!(
+            mod chat;
+        );
+        let error = expand_controller(args, module).unwrap_err();
+        assert!(error.to_string().contains("controller_module!"));
+    }
+
+    #[test]
     fn parse_options() {
         let args: Args = syn::parse_str(
             r#""/users/{id}", state = crate::AppState, methods(GET, POST), customize = add_layer,"#,
@@ -486,12 +531,33 @@ mod tests {
     }
 }
 
+// A native child is an already compiled Rust module. No file discovery is
+// required. Direct cfg attributes guard both registration and documentation.
+struct ControllerMount {
+    cfg: Vec<syn::Attribute>,
+    path: syn::Path,
+}
+impl Parse for ControllerMount {
+    fn parse(input: ParseStream<'_>) -> Result<Self> {
+        let cfg = input.call(syn::Attribute::parse_outer)?;
+        if let Some(attr) = cfg.iter().find(|attr| !attr.path().is_ident("cfg")) {
+            return Err(Error::new_spanned(
+                attr,
+                "mounts supports only direct cfg attributes",
+            ));
+        }
+        let path = syn::Path::parse_mod_style(input)?;
+        Ok(Self { cfg, path })
+    }
+}
+
 struct ControllerArgs {
     prefix: LitStr,
     state: Option<Type>,
     customize: Option<Expr>,
     middleware: Vec<Expr>,
     tag: Option<syn::Meta>,
+    mounts: Vec<ControllerMount>,
 }
 
 impl Parse for ControllerArgs {
@@ -525,6 +591,7 @@ impl Parse for ControllerArgs {
             customize: args.customize,
             middleware: args.middleware,
             tag,
+            mounts: args.mounts,
         })
     }
 }
@@ -552,7 +619,14 @@ fn route_marker(attr: &syn::Attribute, qualifier: &str) -> Option<Option<&'stati
     }))
 }
 
+// Controllers consume compiler-provided tokens only.
 fn expand_controller(args: ControllerArgs, mut module: ItemMod) -> Result<Tokens> {
+    if module.content.is_none() {
+        return Err(Error::new_spanned(
+            &module.ident,
+            "#[controller] requires an inline module; use a plain mod declaration and controller_module! in its source file",
+        ));
+    }
     let runtime = runtime_path()?;
     let qualifier = match crate_name("axum-service-routes") {
         Ok(FoundCrate::Name(name)) => name,
@@ -564,6 +638,7 @@ fn expand_controller(args: ControllerArgs, mut module: ItemMod) -> Result<Tokens
         customize,
         middleware,
         tag,
+        mounts,
     } = args;
     let raw = prefix.value();
     if !raw.starts_with('/')
@@ -588,6 +663,8 @@ fn expand_controller(args: ControllerArgs, mut module: ItemMod) -> Result<Tokens
     let mut metadata = Vec::new();
     let mut api_fragments = Vec::new();
     let mut output = Vec::new();
+    // Resolve inherited types in the parent's lexical context, not the child's.
+    let mut needs_state_alias = false;
     for item in std::mem::take(items) {
         if let Item::Fn(mut function) = item {
             let markers: Vec<_> = function
@@ -620,7 +697,8 @@ fn expand_controller(args: ControllerArgs, mut module: ItemMod) -> Result<Tokens
                     return Err(Error::new_spanned(
                         attr,
                         "controller handlers inherit state; omit the handler-level state option",
-                    ));
+                    )
+                    .into());
                 }
                 route.state = Some(inherited.clone());
             }
@@ -628,17 +706,17 @@ fn expand_controller(args: ControllerArgs, mut module: ItemMod) -> Result<Tokens
                 return Err(Error::new_spanned(
                     attr,
                     "declare the router state on the controller, not on its handlers",
-                ));
+                )
+                .into());
             }
             let name = function.sig.ident.clone();
             if matches!(
                 name.to_string().as_str(),
                 "controller" | "routes" | "PREFIX" | "openapi"
             ) {
-                return Err(Error::new_spanned(
-                    name,
-                    "name is reserved by the controller macro",
-                ));
+                return Err(
+                    Error::new_spanned(name, "name is reserved by the controller macro").into(),
+                );
             }
             let cfg: Vec<_> = function
                 .attrs
@@ -662,15 +740,87 @@ fn expand_controller(args: ControllerArgs, mut module: ItemMod) -> Result<Tokens
             }
             let expanded = expand(route, function, fixed)?;
             output.extend(syn::parse2::<syn::File>(expanded)?.items);
+        } else if let Item::Mod(mut child) = item {
+            let markers: Vec<_> = child
+                .attrs
+                .iter()
+                .enumerate()
+                .filter(|(_, attr)| {
+                    let path = attr.path();
+                    let segments: Vec<_> = path.segments.iter().collect();
+                    (segments.len() == 1 || (segments.len() == 2 && segments[0].ident == qualifier))
+                        && segments.last().is_some_and(|s| s.ident == "controller")
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if markers.is_empty() {
+                output.push(Item::Mod(child));
+                continue;
+            }
+            if markers.len() != 1 || child.attrs.iter().any(|a| a.path().is_ident("cfg_attr")) {
+                return Err(Error::new_spanned(
+                    &child.ident,
+                    "use one controller attribute and direct cfg on child controllers",
+                )
+                .into());
+            }
+            let attr = child.attrs.remove(markers[0]);
+            let mut child_args: ControllerArgs = attr.parse_args()?;
+            if state.is_none() && child_args.state.is_some() {
+                return Err(Error::new_spanned(&child.ident, "a child with explicit router state requires explicit state on its parent controller").into());
+            }
+            if child_args.state.is_none() && state.is_some() {
+                needs_state_alias = true;
+                child_args.state = Some(syn::parse_quote!(super::__AsrControllerState));
+            }
+            if child_args.tag.is_none() {
+                child_args.tag = tag.clone();
+            }
+            let name = child.ident.clone();
+            if child.attrs.iter().any(|a| a.path().is_ident("cfg_attr")) {
+                return Err(Error::new_spanned(
+                    &child.ident,
+                    "cfg_attr on child controller modules is unsupported",
+                )
+                .into());
+            }
+            let cfg: Vec<_> = child
+                .attrs
+                .iter()
+                .filter(|a| a.path().is_ident("cfg"))
+                .map(|a| {
+                    let mut a = a.clone();
+                    a.style = syn::AttrStyle::Outer;
+                    a
+                })
+                .collect();
+            registrations.push(quote! { #(#cfg)* { __asr_scope = __asr_scope.service(self::#name::controller()); } });
+            api_fragments.push(quote! { #(#cfg)* { #runtime::openapi::merge(&mut spec, self::#name::openapi()); } });
+            output.extend(syn::parse2::<syn::File>(expand_controller(child_args, child)?)?.items);
         } else {
             output.push(item);
         }
     }
+    if needs_state_alias {
+        let inherited = state.as_ref().expect("explicit parent state");
+        output.push(syn::parse2(
+            quote!(#[allow(dead_code)] type __AsrControllerState = #inherited;),
+        )?);
+    }
+    // Native modules are compiled independently; their own controller function
+    // supplies their state and documentation. Preserve the same scope ordering.
+    for ControllerMount { cfg, path } in mounts {
+        registrations
+            .push(quote! { #(#cfg)* { __asr_scope = __asr_scope.service(#path::controller()); } });
+        api_fragments
+            .push(quote! { #(#cfg)* { #runtime::openapi::merge(&mut spec, #path::openapi()); } });
+    }
     if registrations.is_empty() {
         return Err(Error::new(
             prefix.span(),
-            "controller must contain at least one directly attributed route",
-        ));
+            "controller must contain at least one attributed route or child controller",
+        )
+        .into());
     }
     let (generics, state_type, bounds) = match state {
         Some(state) => (quote!(), quote!(#state), quote!()),
@@ -687,6 +837,7 @@ fn expand_controller(args: ControllerArgs, mut module: ItemMod) -> Result<Tokens
         quote! {
             /// Generate a document for explicitly documented routes in this controller.
             pub fn openapi() -> #runtime::__private::utoipa::openapi::OpenApi {
+                #[allow(unused_mut)]
                 let mut spec = #runtime::openapi::empty();
                 #(#api_fragments)*
                 #runtime::openapi::prefix(PREFIX, spec)
@@ -702,6 +853,7 @@ fn expand_controller(args: ControllerArgs, mut module: ItemMod) -> Result<Tokens
         /// Build the controller using native Axum routing. All declared routes
         /// are registered before controller middleware is applied.
         pub fn controller #generics () -> #runtime::web::Scope<#state_type> #bounds {
+            #[allow(unused_mut)]
             let mut __asr_scope = #runtime::web::scope::<#state_type>(PREFIX);
             #(#registrations)*
             #customize
@@ -710,6 +862,7 @@ fn expand_controller(args: ControllerArgs, mut module: ItemMod) -> Result<Tokens
         }
         /// Metadata for directly declared, enabled routes (not an Axum router inventory).
         pub fn routes() -> ::std::vec::Vec<#runtime::RouteMetadata> {
+            #[allow(unused_mut)]
             let mut __asr_routes = ::std::vec::Vec::new();
             #(#metadata)*
             __asr_routes
@@ -720,7 +873,9 @@ fn expand_controller(args: ControllerArgs, mut module: ItemMod) -> Result<Tokens
     Ok(quote!(#module))
 }
 
-/// Register directly attributed functions in an inline module as a native scope.
+/// Register attributed functions and child controllers in a module as a native scope.
+/// This attribute accepts inline modules only. For separate files, use a plain
+/// Rust module declaration and `controller_module!` inside the source file.
 ///
 /// Syntax: `#[controller("/prefix", state = AppState, middleware(...),
 /// customize = configure, openapi(tag = "Users"))]` (all options except prefix
@@ -729,18 +884,110 @@ fn expand_controller(args: ControllerArgs, mut module: ItemMod) -> Result<Tokens
 /// Middleware executes in listed order. Registering a handler independently
 /// bypasses controller middleware; do not do so for protected endpoints.
 ///
+/// `mounts(module, ...)` registers independently defined child controllers.
 /// Generates `controller()`, `PREFIX`, `routes()` and, with OpenAPI enabled,
-/// `openapi()`. Only directly attributed functions in the inline module are
-/// discovered; direct cfg is supported but cfg_attr on controller functions is
-/// not. Nested modules and arbitrary aliases are not automatically discovered.
+/// `openapi()`. Directly attributed child controllers are recursively registered;
+/// ordinary modules and arbitrary aliases are not automatically discovered.
+/// Direct cfg is supported but cfg_attr on handlers or child controllers is not.
+/// Child controllers inherit state and OpenAPI tags unless overridden. Explicit
+/// child state must be compatible with the enclosing Axum router state.
+/// `routes()` continues to describe only directly declared routes.
 /// Controller tags are inherited by explicitly documented handlers unless
 /// overridden. Prefixes follow native Axum nesting.
 #[proc_macro_attribute]
 pub fn controller(attr: TokenStream, item: TokenStream) -> TokenStream {
-    syn::parse::<ControllerArgs>(attr)
-        .and_then(|args| {
-            syn::parse::<ItemMod>(item).and_then(|module| expand_controller(args, module))
-        })
+    let args = match syn::parse::<ControllerArgs>(attr) {
+        Ok(args) => args,
+        Err(error) => return error.into_compile_error().into(),
+    };
+    let module = match syn::parse::<ItemMod>(item) {
+        Ok(module) => module,
+        Err(error) => return error.into_compile_error().into(),
+    };
+    expand_controller(args, module)
         .unwrap_or_else(Error::into_compile_error)
         .into()
+}
+
+// Keep this input entirely token-based: rustc/rust-analyzer own the surrounding
+// native module, including imports and out-of-line module declarations.
+struct NativeControllerInput {
+    args: ControllerArgs,
+    items: Vec<Item>,
+}
+impl Parse for NativeControllerInput {
+    fn parse(input: ParseStream<'_>) -> Result<Self> {
+        let options;
+        syn::parenthesized!(options in input);
+        let args = options.parse()?;
+        input.parse::<Token![;]>()?;
+        let mut items = Vec::new();
+        while !input.is_empty() {
+            items.push(input.parse()?);
+        }
+        Ok(Self { args, items })
+    }
+}
+
+fn expand_native_controller(input: NativeControllerInput) -> Result<Tokens> {
+    let NativeControllerInput { args, items } = input;
+    if contains_outline(&items) {
+        return Err(Error::new(args.prefix.span(), "declare external modules outside controller_module! and mount child controllers with mounts(...)").into());
+    }
+    // Reuse inline controller expansion without emitting its temporary wrapper.
+    // Original input tokens keep their compiler spans; no source is read from disk.
+    let module: ItemMod = syn::parse2(quote!(mod __asr_native_controller { #(#items)* }))?;
+    let expanded = expand_controller(args, module)?;
+    let module: ItemMod = syn::parse2(expanded)?;
+    let (_, items) = module.content.expect("inline controller expansion");
+    Ok(quote!(#(#items)*))
+}
+
+/// Declare a controller directly inside an ordinary Rust source module.
+///
+/// Keep `mod chat;`, module imports, inner documentation and external child
+/// declarations outside the macro. The compiler and IDE own those declarations.
+/// Put local attributed handlers inside the macro; they retain their input spans
+/// and are discovered automatically. No filesystem discovery is performed.
+///
+/// ```text
+/// // chat.rs (loaded by a plain `mod chat;`)
+/// use axum_service_routes::controller_module;
+/// use axum::extract::State;
+/// use crate::AppState;
+/// mod rooms;
+/// controller_module! {
+///     ("/chat", state = AppState, mounts(rooms));
+///     #[get("/")]
+///     async fn index(State(_): State<AppState>) -> &'static str { "Chat" }
+/// }
+/// ```
+///
+/// The parent registers `chat::controller()` normally. Child source modules
+/// define their own controller with a compatible state. `mounts(rooms, other)`
+/// explicitly registers child controllers after local handlers and inline children;
+/// a mount may carry a direct `#[cfg(...)]`. Middleware covers the whole subtree.
+/// State and OpenAPI tags inherit within the supplied inline tokens, not across
+/// independently compiled native modules. Declare them in each native child.
+/// `routes()` lists local handlers; `openapi()` also includes mounted children.
+#[proc_macro]
+pub fn controller_module(input: TokenStream) -> TokenStream {
+    let input = match syn::parse::<NativeControllerInput>(input) {
+        Ok(input) => input,
+        Err(error) => return error.into_compile_error().into(),
+    };
+    expand_native_controller(input)
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
+// Native out-of-line declarations belong outside the function-like macro.
+fn contains_outline(items: &[Item]) -> bool {
+    items.iter().any(|item| match item {
+        Item::Mod(m) => m
+            .content
+            .as_ref()
+            .is_none_or(|(_, items)| contains_outline(items)),
+        _ => false,
+    })
 }

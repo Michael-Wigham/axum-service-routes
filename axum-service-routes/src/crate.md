@@ -98,7 +98,8 @@ tracked by the documentation collector.
 
 ## Controllers and application state
 
-Controllers collect directly attributed functions in an inline module.
+Controllers collect directly attributed functions and child controllers from inline tokens.
+For separate files, prefer the native module API described below.
 They generate `controller()`, `PREFIX`, `routes()` and, when enabled,
 `openapi()`. Register the controller explicitly. The prefix is relative to its
 parent scope. Nested modules and arbitrarily aliased attributes are not discovered.
@@ -121,6 +122,138 @@ let _: Router = Router::<AppState>::new().service(users::controller())
     .with_state(AppState { name: "users".into() });
 # }
 ```
+
+### Nested controllers
+
+Register the parent once to mount all its descendants. Child prefixes compose
+using native Axum nesting; a child root handler maps to the child's mount path.
+Children inherit the enclosing router state and OpenAPI tag unless overridden.
+Explicit child state must be compatible with the parent (use `FromRef` for
+substates). If a child needs explicit state, declare it on the parent too.
+Parent middleware wraps the entire registered subtree, including child
+middleware. Customizers still run after registration and before layers.
+A controller may contain only child controllers, without direct handlers.
+
+```rust
+# #[cfg(feature = "macros")]
+# {
+use axum::Router;
+use axum_service_routes::{controller, ServiceRouter};
+#[controller("/chat")]
+mod chat {
+    #[controller("/rooms")]
+    mod rooms {
+        #[get("/")]
+        async fn index() -> &'static str { "Rooms" }
+    }
+}
+let _: Router = Router::new().service(chat::controller());
+// GET /chat/rooms
+assert!(chat::routes().is_empty());
+# }
+```
+
+`routes()` intentionally remains direct-only declaration metadata; the
+child's `routes()` and `PREFIX` are relative to that child. `openapi()` and
+automatic OpenAPI collection include descendants with composed paths.
+Direct `cfg` is propagated to registration and documentation. As with
+ordinary scopes, applying route middleware to an entirely empty router panics.
+
+### Native controllers in separate files
+
+The `controller_module!` macro keeps native Rust
+module declarations outside procedural expansion. This is the supported
+architecture for applications split into source files, particularly when
+source locations and IDE navigation matter. It consumes source tokens, never
+reads controller files from disk, and emits the same controller API directly
+into the surrounding module. The library does not need to implement Rust's
+module resolver or recover filesystem paths from macro spans.
+
+In `src/main.rs`:
+
+```text
+mod chat;
+// ... application state and server setup ...
+let app = Router::<AppState>::new()
+    .service(chat::controller())
+    .with_state(state);
+```
+
+In `src/chat.rs`:
+
+```text
+use axum_service_routes::controller_module;
+use axum::extract::State;
+use crate::AppState;
+mod rooms;
+
+controller_module! {
+    ("/chat", state = AppState, openapi(tag = "Chat"), mounts(rooms));
+
+    #[get("/")]
+    async fn index() -> &'static str { "Chat service" }
+
+    #[get("/status")]
+    async fn status(State(state): State<AppState>) -> String {
+        state.server_name.clone()
+    }
+}
+```
+
+In `src/chat/rooms.rs`:
+
+```text
+use axum_service_routes::controller_module;
+use crate::AppState;
+controller_module! {
+    ("/rooms", state = AppState, openapi(tag = "Chat"));
+    #[get("/")]
+    async fn index() -> &'static str { "Chat rooms" }
+}
+```
+
+The first parenthesized argument group has the same options as the inline
+`controller` attribute, followed by a semicolon and the local items.
+`mounts(child, other::child)` explicitly registers independently compiled
+child controllers. It also accepts `#[cfg(...)] child`, guarding both
+registration and OpenAPI generation. Declare all external module items,
+file-level documentation (`//!`), imports and ordinary helper items outside
+the macro for normal Rust module semantics. Inline child controllers may
+remain inside the macro and inherit state and OpenAPI tags automatically.
+
+Local route discovery is automatic within the macro body; arbitrary items
+outside it cannot be inspected by a procedural macro. Native children declare
+their own compatible router state and OpenAPI tag. Enclosing middleware still
+wraps all mounted descendants; direct child registration bypasses that
+middleware. Explicit mounts are registered after local routes and inline
+children, before the controller customizer and middleware. Do not mount the
+same child twice. `routes()` lists direct local handlers; `openapi()` collects
+all documented descendants, including explicitly mounted native children.
+
+This API works on the library's Rust 1.88 MSRV because it uses a stable
+function-like macro and native module declarations. No extra Cargo feature is required.
+
+The Rust compiler and rust-analyzer load `chat.rs` and `rooms.rs` normally.
+Original handler tokens are passed through the ordinary inline expansion,
+so diagnostics and `file!()`, `line!()`, and relative includes are expected
+to use their original source spans. Macro-generated items still have generated
+spans, and IDE semantic features inside expansions depend on rust-analyzer.
+The supplied regression tests check these properties; full IDE compatibility
+is not claimed until those tests pass on a real toolchain.
+
+Run the example and validation from the workspace root:
+
+```sh
+cargo run --manifest-path examples/native-controller/Cargo.toml
+cargo test --manifest-path examples/native-controller/Cargo.toml --all-features
+python3 examples/native-controller/check_diagnostics.py
+python3 examples/native-controller/check_navigation.py
+```
+
+The navigation test requires a compatible rust-analyzer executable. It uses
+actual LSP go-to-definition requests without disabling macros.
+The `#[controller]` attribute is for inline modules only. For separate source
+files, use ordinary `mod` declarations and `controller_module!` as above.
 
 `Router<S>` denotes a router missing state `S`; supply it with `with_state`
 before serving. State must satisfy Axum's bounds. Explicitly declare the router
@@ -170,3 +303,10 @@ Utoipa 6 must be a direct compatible dependency in a documented consumer.
 Swagger UI 10 is optional and belongs to the consumer. For CI/CD, export the
 native document with `to_pretty_json()` and `std::fs::write`; no server or state
 instance is needed, but router construction and customizers still execute.
+With the feature disabled annotations are ignored; consumer schema derives
+must also be conditionally enabled. No documentation endpoint is implicit.
+Combined methods share documentation options; explicit operation IDs are
+rejected for combined routes. Security and schemas are not inferred from
+middleware or extractors. Native routes and resource closures are not discovered.
+CONNECT and wildcard paths cannot be annotated. Schema conflicts follow Utoipa
+merge rules; use globally unique schema names and operation IDs.
