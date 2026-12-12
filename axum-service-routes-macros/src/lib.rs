@@ -1,0 +1,746 @@
+//! Route declaration macros. All generated routing delegates to Axum.
+//!
+//! Use the re-exports in `axum-service-routes`, not this implementation crate
+//! directly. The runtime crate owns the `macros` and `openapi` feature switches.
+//! See the runtime crate documentation for architecture, state, middleware,
+//! and complete executable examples.
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+#![deny(rustdoc::broken_intra_doc_links)]
+
+use proc_macro::TokenStream;
+use proc_macro_crate::{FoundCrate, crate_name};
+use proc_macro2::{Span, TokenStream as Tokens};
+use quote::{format_ident, quote};
+use syn::{
+    Error, Expr, Ident, Item, ItemFn, ItemMod, LitStr, Result, Token, Type,
+    parse::{Parse, ParseStream},
+    punctuated::Punctuated,
+};
+
+struct Args {
+    path: LitStr,
+    state: Option<Type>,
+    methods: Vec<Ident>,
+    customize: Option<Expr>,
+    middleware: Vec<Expr>,
+    name: Option<LitStr>,
+    openapi: Option<Vec<syn::Meta>>,
+}
+
+impl Parse for Args {
+    fn parse(input: ParseStream<'_>) -> Result<Self> {
+        let mut args = Self {
+            path: input.parse()?,
+            state: None,
+            methods: Vec::new(),
+            customize: None,
+            middleware: Vec::new(),
+            name: None,
+            openapi: None,
+        };
+        while !input.is_empty() {
+            input.parse::<Token![,]>()?;
+            if input.is_empty() {
+                break;
+            }
+            let key: Ident = input.parse()?;
+            match key.to_string().as_str() {
+                "state" if args.state.is_none() => {
+                    input.parse::<Token![=]>()?;
+                    args.state = Some(input.parse()?);
+                }
+                "customize" if args.customize.is_none() => {
+                    input.parse::<Token![=]>()?;
+                    args.customize = Some(input.parse()?);
+                }
+                "name" if args.name.is_none() => {
+                    input.parse::<Token![=]>()?;
+                    let name: LitStr = input.parse()?;
+                    if name.value().trim().is_empty() {
+                        return Err(Error::new(name.span(), "route name cannot be empty"));
+                    }
+                    args.name = Some(name);
+                }
+                "middleware" if args.middleware.is_empty() => {
+                    let content;
+                    syn::parenthesized!(content in input);
+                    args.middleware = Punctuated::<Expr, Token![,]>::parse_terminated(&content)?
+                        .into_iter()
+                        .collect();
+                    if args.middleware.is_empty() {
+                        return Err(Error::new(key.span(), "middleware(...) cannot be empty"));
+                    }
+                }
+                "openapi" if args.openapi.is_none() => {
+                    let content;
+                    syn::parenthesized!(content in input);
+                    let options = Punctuated::<syn::Meta, Token![,]>::parse_terminated(&content)?;
+                    args.openapi = Some(options.into_iter().collect());
+                }
+                "methods" if args.methods.is_empty() => {
+                    let content;
+                    syn::parenthesized!(content in input);
+                    args.methods = Punctuated::<Ident, Token![,]>::parse_terminated(&content)?
+                        .into_iter()
+                        .collect();
+                    if args.methods.is_empty() {
+                        return Err(Error::new(key.span(), "methods(...) cannot be empty"));
+                    }
+                }
+                _ => {
+                    return Err(Error::new(
+                        key.span(),
+                        "unknown or duplicate route option; expected state, methods, customize, middleware, name, or openapi",
+                    ));
+                }
+            }
+        }
+        Ok(args)
+    }
+}
+
+fn is_method(method: &str) -> bool {
+    matches!(
+        method,
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "TRACE" | "CONNECT"
+    )
+}
+
+fn runtime_path() -> Result<Tokens> {
+    match crate_name("axum-service-routes") {
+        // The absolute path also works in this package's examples and integration tests.
+        Ok(FoundCrate::Itself) => Ok(quote!(::axum_service_routes)),
+        Ok(FoundCrate::Name(name)) => {
+            let ident = format_ident!("{}", name);
+            Ok(quote!(::#ident))
+        }
+        Err(e) => Err(Error::new(Span::call_site(), e.to_string())),
+    }
+}
+
+fn expand(args: Args, mut function: ItemFn, fixed: Option<&str>) -> Result<Tokens> {
+    let runtime = runtime_path()?;
+    let Args {
+        path,
+        state,
+        methods,
+        customize,
+        middleware,
+        name: route_name,
+        openapi,
+    } = args;
+    let raw_path = path.value();
+    if !raw_path.starts_with('/') {
+        return Err(Error::new(path.span(), "route path must start with '/'"));
+    }
+    if raw_path
+        .split('/')
+        .any(|s| s.starts_with(':') || s.starts_with('*'))
+    {
+        return Err(Error::new(
+            path.span(),
+            "use Axum 0.8 path syntax: {id} or {*rest}",
+        ));
+    }
+    let sig = &function.sig;
+    if sig.asyncness.is_none()
+        || sig.constness.is_some()
+        || sig.unsafety.is_some()
+        || sig.abi.is_some()
+        || !sig.generics.params.is_empty()
+        || sig.generics.where_clause.is_some()
+        || sig
+            .inputs
+            .iter()
+            .any(|arg| matches!(arg, syn::FnArg::Receiver(_)))
+    {
+        return Err(Error::new_spanned(
+            sig,
+            "route requires a non-generic, safe async free function",
+        ));
+    }
+    let methods = match fixed {
+        Some(method) if methods.is_empty() => vec![Ident::new(method, Span::call_site())],
+        Some(_) => {
+            return Err(Error::new(
+                path.span(),
+                "methods(...) is only supported by #[route]",
+            ));
+        }
+        None if methods.is_empty() => {
+            return Err(Error::new(
+                path.span(),
+                "#[route] requires methods(GET, POST, ...)",
+            ));
+        }
+        None => methods,
+    };
+    let methods: Vec<_> = methods
+        .into_iter()
+        .map(|m| Ident::new(&m.to_string().to_ascii_uppercase(), m.span()))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    for method in &methods {
+        let name = method.to_string();
+        if !matches!(
+            name.as_str(),
+            "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "TRACE" | "CONNECT"
+        ) {
+            return Err(Error::new(method.span(), "unsupported HTTP method"));
+        }
+        if !seen.insert(name) {
+            return Err(Error::new(method.span(), "duplicate HTTP method"));
+        }
+    }
+    // Apply direct cfg attributes to every generated item; copy documentation
+    // to the service struct and retain other attributes on the handler.
+    let cfg: Vec<_> = function
+        .attrs
+        .iter()
+        .filter(|a| a.path().is_ident("cfg"))
+        .cloned()
+        .collect();
+    let docs: Vec<_> = function
+        .attrs
+        .iter()
+        .filter(|a| a.path().is_ident("doc"))
+        .cloned()
+        .collect();
+    if let Some(attr) = function
+        .attrs
+        .iter()
+        .find(|a| a.path().is_ident("cfg_attr"))
+    {
+        return Err(Error::new_spanned(
+            attr,
+            "place cfg_attr on an enclosing module or before the route attribute",
+        ));
+    }
+    function.attrs.retain(|a| !a.path().is_ident("cfg"));
+    let name = function.sig.ident.clone();
+    let visibility = function.vis.clone();
+    function.sig.ident = Ident::new("handler", name.span());
+    let (impl_generics, state_type, bounds) = match state {
+        Some(state) => (quote!(), quote!(#state), quote!()),
+        None => (
+            quote!(<__AxumRouteState>),
+            quote!(__AxumRouteState),
+            quote!(where __AxumRouteState: Clone + Send + Sync + 'static),
+        ),
+    };
+    let axum = quote!(#runtime::__private::axum);
+    // `on` accepts a union of method filters. Build the union using the
+    // native `or` method (not a separate runtime dispatch table).
+    let first = &methods[0];
+    let remaining = &methods[1..];
+    let filter = quote!(#axum::routing::MethodFilter::#first #(.or(#axum::routing::MethodFilter::#remaining))*);
+    let customize = customize.map(|expr| quote!(let method_router = (#expr)(method_router);));
+    let route_name = route_name.unwrap_or_else(|| LitStr::new(&name.to_string(), name.span()));
+    let method_names: Vec<_> = methods
+        .iter()
+        .map(|m| LitStr::new(&m.to_string(), m.span()))
+        .collect();
+    let layers = middleware.iter().rev();
+    let (api_items, api_method) = expand_openapi(
+        openapi.as_deref(),
+        &name,
+        &path,
+        &methods,
+        &cfg,
+        &docs,
+        &runtime,
+    )?;
+    let documentation = if cfg!(feature = "openapi") && openapi.is_some() {
+        quote! { fn documentation(&self) -> Option<#runtime::__private::utoipa::openapi::OpenApi> { Some(Self::openapi()) } }
+    } else {
+        quote!()
+    };
+    Ok(quote! {
+        #api_items
+        #(#cfg)*
+        #(#docs)*
+        #[allow(non_camel_case_types)]
+        #visibility struct #name;
+
+        #(#cfg)*
+        impl #name {
+            /// Declared route metadata (relative to any containing scope).
+            pub const METADATA: #runtime::RouteMetadata = #runtime::RouteMetadata {
+                name: #route_name, path: #path, methods: &[#(#method_names),*],
+            };
+            #function
+            #api_method
+        }
+
+        #(#cfg)*
+        impl #impl_generics #runtime::Route<#state_type> for #name #bounds {
+            #documentation
+            fn register(self, router: #axum::Router<#state_type>) -> #axum::Router<#state_type> {
+                let method_router: #axum::routing::MethodRouter<#state_type> =
+                    #axum::routing::on(#filter, Self::handler);
+                #customize
+                #(let method_router = method_router.route_layer(#layers);)*
+                router.route(#path, method_router)
+            }
+        }
+    })
+}
+
+// Documentation-only helper functions are never called. Keeping Utoipa's
+// generated path items at module scope avoids applying its macro to methods.
+fn expand_openapi(
+    options: Option<&[syn::Meta]>,
+    name: &Ident,
+    path: &LitStr,
+    methods: &[Ident],
+    cfg: &[syn::Attribute],
+    docs: &[syn::Attribute],
+    runtime: &Tokens,
+) -> Result<(Tokens, Tokens)> {
+    let Some(options) = options else {
+        return Ok((quote!(), quote!()));
+    };
+    // Accept the annotation even when the feature is disabled, allowing the
+    // same routing source to build without any documentation dependencies.
+    if !cfg!(feature = "openapi") {
+        return Ok((quote!(), quote!()));
+    }
+    for option in options {
+        let key = option.path();
+        if key.is_ident("path")
+            || key.is_ident("context_path")
+            || key.is_ident("method")
+            || key.is_ident("impl_for")
+            || key
+                .get_ident()
+                .is_some_and(|i| is_method(&i.to_string().to_ascii_uppercase()))
+        {
+            return Err(Error::new_spanned(
+                option,
+                "OpenAPI path and HTTP methods are supplied by the routing attribute",
+            ));
+        }
+        if methods.len() > 1 && key.is_ident("operation_id") {
+            return Err(Error::new_spanned(
+                option,
+                "combined routes generate distinct operation IDs; omit operation_id",
+            ));
+        }
+    }
+    if methods.iter().any(|m| m == "CONNECT") || path.value().contains("{*") {
+        return Err(Error::new(
+            path.span(),
+            "OpenAPI does not represent CONNECT or Axum wildcard paths; omit openapi(...) for this route",
+        ));
+    }
+    let helpers: Vec<_> = methods
+        .iter()
+        .map(|m| format_ident!("__asr_doc_{}_{}", name, m.to_string().to_ascii_lowercase()))
+        .collect();
+    let verbs: Vec<_> = methods
+        .iter()
+        .map(|m| Ident::new(&m.to_string().to_ascii_lowercase(), m.span()))
+        .collect();
+    let ids: Vec<_> = verbs
+        .iter()
+        .map(|m| LitStr::new(&format!("{}_{m}", name), name.span()))
+        .collect();
+    let explicit_id = options.iter().any(|m| m.path().is_ident("operation_id"));
+    let items = helpers
+        .iter()
+        .zip(verbs.iter())
+        .zip(ids.iter())
+        .map(|((helper, verb), id)| {
+            let id = if explicit_id {
+                quote!()
+            } else {
+                quote!(operation_id = concat!(module_path!(), "::", #id),)
+            };
+            quote! {
+                #(#cfg)*
+                #(#docs)*
+                #[::utoipa::path(#verb, path = #path, #id #(#options),*)]
+                #[allow(dead_code)]
+                fn #helper() {}
+            }
+        });
+    Ok((
+        quote!(#(#items)*),
+        quote! {
+            /// Generate an OpenAPI fragment for this handler (relative path).
+            pub fn openapi() -> #runtime::__private::utoipa::openapi::OpenApi {
+                let mut spec = #runtime::openapi::empty();
+                #({
+                    #[derive(::utoipa::OpenApi)]
+                    #[openapi(paths(#helpers))]
+                    struct __AsrDoc;
+                    #runtime::openapi::merge(&mut spec, <__AsrDoc as #runtime::__private::utoipa::OpenApi>::openapi());
+                })*
+                spec
+            }
+        },
+    ))
+}
+
+fn dispatch(attr: TokenStream, item: TokenStream, method: Option<&str>) -> TokenStream {
+    let result = syn::parse::<Args>(attr).and_then(|args| {
+        syn::parse::<ItemFn>(item).and_then(|function| expand(args, function, method))
+    });
+    result.unwrap_or_else(Error::into_compile_error).into()
+}
+
+macro_rules! method_macros {
+    ($($name:ident => $method:literal),+ $(,)?) => {
+        $(#[doc = concat!("Register an async handler for HTTP ", $method, ". See `route` for common options (omit `methods(...)`).")]
+        #[proc_macro_attribute]
+        pub fn $name(attr: TokenStream, item: TokenStream) -> TokenStream {
+            dispatch(attr, item, Some($method))
+        })+
+    };
+}
+method_macros! {
+    get => "GET", post => "POST", put => "PUT", patch => "PATCH",
+    delete => "DELETE", head => "HEAD", options => "OPTIONS", trace => "TRACE", connect => "CONNECT",
+}
+
+/// Register one async handler for multiple HTTP methods.
+///
+/// Syntax: `#[route("/path", methods(GET, POST), ...)]`.
+/// The methods list is mandatory here and forbidden on single-method attributes.
+/// Supported verbs: GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS, TRACE, CONNECT.
+/// Bare method identifiers and duplicate methods are rejected.
+///
+/// Common options (also valid for single-method attributes):
+///
+/// - `state = AppState`: concrete missing router state, supporting native FromRef.
+/// - `name = "name"`: declaration metadata name, not a uniqueness guarantee.
+/// - `customize = function`: native MethodRouter -> MethodRouter transformation.
+/// - `middleware(layer1, layer2)`: native Tower layers in request execution order,
+///   applied after customization using route_layer.
+/// - `openapi(...)`: Utoipa options, ignored when the feature is disabled.
+///   Path and methods are supplied by the macro; use explicit responses, params,
+///   request_body and tags. Multi-method routes share options and generated IDs;
+///   explicit operation_id is rejected for multi-method routes.
+///
+/// The original function becomes a unit service struct. Its associated `handler`
+/// retains the original visibility, `METADATA` describes the declaration, and
+/// `openapi()` is generated for documented routes when enabled.
+/// Use a non-generic safe async free function, Axum 0.8 path syntax, and put
+/// conditional attributes before the route attribute or on an enclosing module.
+#[proc_macro_attribute]
+pub fn route(attr: TokenStream, item: TokenStream) -> TokenStream {
+    dispatch(attr, item, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parse_options() {
+        let args: Args = syn::parse_str(
+            r#""/users/{id}", state = crate::AppState, methods(GET, POST), customize = add_layer,"#,
+        )
+        .unwrap();
+        assert_eq!(args.path.value(), "/users/{id}");
+        assert_eq!(args.methods.len(), 2);
+        assert!(args.state.is_some() && args.customize.is_some());
+    }
+    #[test]
+    fn parse_controller_options() {
+        let args: ControllerArgs = syn::parse_str(
+            r#""/api", state = AppState, middleware(first(), second()), customize = configure"#,
+        )
+        .unwrap();
+        assert_eq!(args.prefix.value(), "/api");
+        assert_eq!(args.middleware.len(), 2);
+        assert!(args.state.is_some() && args.customize.is_some());
+        assert!(syn::parse_str::<ControllerArgs>(r#""/api", methods(GET)"#).is_err());
+        assert!(syn::parse_str::<ControllerArgs>(r#""/api", name = "api""#).is_err());
+    }
+    #[test]
+    fn parse_route_metadata_and_middleware() {
+        let args: Args =
+            syn::parse_str(r#""/", name = "health", middleware(first(), second())"#).unwrap();
+        assert_eq!(args.name.unwrap().value(), "health");
+        assert_eq!(args.middleware.len(), 2);
+        for invalid in [
+            r#""/", name = """#,
+            r#""/", middleware()"#,
+            r#""/", middleware(a), middleware(b)"#,
+        ] {
+            assert!(syn::parse_str::<Args>(invalid).is_err());
+        }
+    }
+    #[test]
+    fn reject_invalid_options() {
+        for text in [
+            r#""/", get, post"#,
+            r#""/", methods(GET), post"#,
+            r#""/", methods()"#,
+            r#""/", bogus = Foo"#,
+            r#""/", state = A, state = B"#,
+        ] {
+            assert!(syn::parse_str::<Args>(text).is_err());
+        }
+    }
+}
+
+struct ControllerArgs {
+    prefix: LitStr,
+    state: Option<Type>,
+    customize: Option<Expr>,
+    middleware: Vec<Expr>,
+    tag: Option<syn::Meta>,
+}
+
+impl Parse for ControllerArgs {
+    fn parse(input: ParseStream<'_>) -> Result<Self> {
+        let args: Args = input.parse()?;
+        if !args.methods.is_empty() || args.name.is_some() {
+            return Err(Error::new(
+                args.path.span(),
+                "controller accepts state, customize, and middleware options only",
+            ));
+        }
+        let mut tag = None;
+        if let Some(options) = args.openapi {
+            for option in options {
+                if option.path().is_ident("tag")
+                    && matches!(&option, syn::Meta::NameValue(_))
+                    && tag.is_none()
+                {
+                    tag = Some(option);
+                } else {
+                    return Err(Error::new_spanned(
+                        option,
+                        "controller openapi(...) accepts only tag = ...",
+                    ));
+                }
+            }
+        }
+        Ok(Self {
+            prefix: args.path,
+            state: args.state,
+            customize: args.customize,
+            middleware: args.middleware,
+            tag,
+        })
+    }
+}
+
+// Deliberately recognize only bare route markers or paths qualified with our
+// actual dependency name. No attempt to resolve arbitrary imported aliases.
+fn route_marker(attr: &syn::Attribute, qualifier: &str) -> Option<Option<&'static str>> {
+    let path = attr.path();
+    let segments: Vec<_> = path.segments.iter().collect();
+    if segments.len() != 1 && !(segments.len() == 2 && segments[0].ident == qualifier) {
+        return None;
+    }
+    Some(Some(match segments.last()?.ident.to_string().as_str() {
+        "get" => "GET",
+        "post" => "POST",
+        "put" => "PUT",
+        "patch" => "PATCH",
+        "delete" => "DELETE",
+        "head" => "HEAD",
+        "options" => "OPTIONS",
+        "trace" => "TRACE",
+        "connect" => "CONNECT",
+        "route" => return Some(None),
+        _ => return None,
+    }))
+}
+
+fn expand_controller(args: ControllerArgs, mut module: ItemMod) -> Result<Tokens> {
+    let runtime = runtime_path()?;
+    let qualifier = match crate_name("axum-service-routes") {
+        Ok(FoundCrate::Name(name)) => name,
+        _ => "axum_service_routes".to_owned(),
+    };
+    let ControllerArgs {
+        prefix,
+        state,
+        customize,
+        middleware,
+        tag,
+    } = args;
+    let raw = prefix.value();
+    if !raw.starts_with('/')
+        || raw == "/"
+        || raw.ends_with('/')
+        || raw
+            .split('/')
+            .any(|s| s.starts_with(':') || s.starts_with('*') || s.contains("{*"))
+    {
+        return Err(Error::new(
+            prefix.span(),
+            "controller prefix must start with '/', be non-root, have no trailing slash or wildcard, and use Axum 0.8 path syntax",
+        ));
+    }
+    let Some((_, items)) = &mut module.content else {
+        return Err(Error::new_spanned(
+            &module.ident,
+            "controller requires an inline module",
+        ));
+    };
+    let mut registrations = Vec::new();
+    let mut metadata = Vec::new();
+    let mut api_fragments = Vec::new();
+    let mut output = Vec::new();
+    for item in std::mem::take(items) {
+        if let Item::Fn(mut function) = item {
+            let markers: Vec<_> = function
+                .attrs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, a)| route_marker(a, &qualifier).map(|m| (i, m)))
+                .collect();
+            if function.attrs.iter().any(|a| a.path().is_ident("cfg_attr")) {
+                return Err(Error::new_spanned(
+                    &function.sig,
+                    "cfg_attr on controller functions is unsupported; use direct cfg or an enclosing module",
+                ));
+            }
+            if markers.is_empty() {
+                output.push(Item::Fn(function));
+                continue;
+            }
+            if markers.len() != 1 {
+                return Err(Error::new_spanned(
+                    &function.sig,
+                    "use one route attribute per controller handler; use #[route] for multiple methods",
+                ));
+            }
+            let (index, fixed) = markers[0];
+            let attr = function.attrs.remove(index);
+            let mut route: Args = attr.parse_args()?;
+            if let Some(inherited) = &state {
+                if route.state.is_some() {
+                    return Err(Error::new_spanned(
+                        attr,
+                        "controller handlers inherit state; omit the handler-level state option",
+                    ));
+                }
+                route.state = Some(inherited.clone());
+            }
+            if state.is_none() && route.state.is_some() {
+                return Err(Error::new_spanned(
+                    attr,
+                    "declare the router state on the controller, not on its handlers",
+                ));
+            }
+            let name = function.sig.ident.clone();
+            if matches!(
+                name.to_string().as_str(),
+                "controller" | "routes" | "PREFIX" | "openapi"
+            ) {
+                return Err(Error::new_spanned(
+                    name,
+                    "name is reserved by the controller macro",
+                ));
+            }
+            let cfg: Vec<_> = function
+                .attrs
+                .iter()
+                .filter(|a| a.path().is_ident("cfg"))
+                .cloned()
+                .collect();
+            registrations
+                .push(quote! { #(#cfg)* { __asr_scope = __asr_scope.service(self::#name); } });
+            metadata.push(quote! { #(#cfg)* { __asr_routes.push(self::#name::METADATA); } });
+            if let Some(options) = &mut route.openapi {
+                if let Some(tag) = &tag {
+                    if !options
+                        .iter()
+                        .any(|m| m.path().is_ident("tag") || m.path().is_ident("tags"))
+                    {
+                        options.push(tag.clone());
+                    }
+                }
+                api_fragments.push(quote! { #(#cfg)* { #runtime::openapi::merge(&mut spec, self::#name::openapi()); } });
+            }
+            let expanded = expand(route, function, fixed)?;
+            output.extend(syn::parse2::<syn::File>(expanded)?.items);
+        } else {
+            output.push(item);
+        }
+    }
+    if registrations.is_empty() {
+        return Err(Error::new(
+            prefix.span(),
+            "controller must contain at least one directly attributed route",
+        ));
+    }
+    let (generics, state_type, bounds) = match state {
+        Some(state) => (quote!(), quote!(#state), quote!()),
+        None => (
+            quote!(<__AxumControllerState>),
+            quote!(__AxumControllerState),
+            quote!(where __AxumControllerState: Clone + Send + Sync + 'static),
+        ),
+    };
+    let customize =
+        customize.map(|expr| quote!(__asr_scope = __asr_scope.configure_router(#expr);));
+    let layers = middleware.iter().rev();
+    let api = if cfg!(feature = "openapi") {
+        quote! {
+            /// Generate a document for explicitly documented routes in this controller.
+            pub fn openapi() -> #runtime::__private::utoipa::openapi::OpenApi {
+                let mut spec = #runtime::openapi::empty();
+                #(#api_fragments)*
+                #runtime::openapi::prefix(PREFIX, spec)
+            }
+        }
+    } else {
+        quote!()
+    };
+    let generated = quote! {
+        #api
+        /// The declared mount prefix (relative to any enclosing scope).
+        pub const PREFIX: &str = #prefix;
+        /// Build the controller using native Axum routing. All declared routes
+        /// are registered before controller middleware is applied.
+        pub fn controller #generics () -> #runtime::web::Scope<#state_type> #bounds {
+            let mut __asr_scope = #runtime::web::scope::<#state_type>(PREFIX);
+            #(#registrations)*
+            #customize
+            #(__asr_scope = __asr_scope.route_layer(#layers);)*
+            __asr_scope
+        }
+        /// Metadata for directly declared, enabled routes (not an Axum router inventory).
+        pub fn routes() -> ::std::vec::Vec<#runtime::RouteMetadata> {
+            let mut __asr_routes = ::std::vec::Vec::new();
+            #(#metadata)*
+            __asr_routes
+        }
+    };
+    output.extend(syn::parse2::<syn::File>(generated)?.items);
+    *items = output;
+    Ok(quote!(#module))
+}
+
+/// Register directly attributed functions in an inline module as a native scope.
+///
+/// Syntax: `#[controller("/prefix", state = AppState, middleware(...),
+/// customize = configure, openapi(tag = "Users"))]` (all options except prefix
+/// are optional). State belongs on the controller, not its handlers. The
+/// customizer transforms the native Router after registration and before layers.
+/// Middleware executes in listed order. Registering a handler independently
+/// bypasses controller middleware; do not do so for protected endpoints.
+///
+/// Generates `controller()`, `PREFIX`, `routes()` and, with OpenAPI enabled,
+/// `openapi()`. Only directly attributed functions in the inline module are
+/// discovered; direct cfg is supported but cfg_attr on controller functions is
+/// not. Nested modules and arbitrary aliases are not automatically discovered.
+/// Controller tags are inherited by explicitly documented handlers unless
+/// overridden. Prefixes follow native Axum nesting.
+#[proc_macro_attribute]
+pub fn controller(attr: TokenStream, item: TokenStream) -> TokenStream {
+    syn::parse::<ControllerArgs>(attr)
+        .and_then(|args| {
+            syn::parse::<ItemMod>(item).and_then(|module| expand_controller(args, module))
+        })
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}

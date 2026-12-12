@@ -1,0 +1,51 @@
+[package]
+name = "axum-service-routes"
+description = "Actix-web inspired routing ergonomics for Axum"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "README.md"
+publish = false
+
+[features]
+default = ["macros"]
+macros = ["dep:axum-service-routes-macros"]
+openapi = ["macros", "dep:utoipa", "axum-service-routes-macros/openapi"]
+
+[dependencies]
+axum.workspace = true
+tower.workspace = true
+utoipa = { version = "6", optional = true }
+axum-service-routes-macros = { workspace = true, optional = true }
+
+[dev-dependencies]
+axum = { workspace = true, features = ["macros"] }
+tower = { workspace = true, features = ["util"] }
+tower-http.workspace = true
+tokio.workspace = true
+serde = { version = "1", features = ["derive"] }
+tracing-subscriber = "0.3"
+criterion = { version = "0.5", features = ["async_tokio"] }
+tracing = { version = "0.1", features = ["attributes"] }
+
+[[example]]
+name = "basic"
+required-features = ["macros"]
+
+[[example]]
+name = "state_and_middleware"
+required-features = ["macros"]
+
+[[example]]
+name = "controllers"
+required-features = ["macros"]
+
+[[bench]]
+name = "routing"
+harness = false
+required-features = ["macros"]
+
+[package.metadata.docs.rs]
+all-features = true

@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <title>WebSocket echo</title>
+    </head>
+
+    <body>
+        <h1>WebSocket echo</h1>
+
+        <p id="state">Connecting ...</p>
+
+        <form id="form">
+            <input id="message" value="Hello" aria-label="Message" /><button id="send" disabled>
+                Send
+            </button>
+        </form>
+        <pre id="log"></pre>
+    </body>
+
+    <script>
+        const socket = new WebSocket(
+            `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/ws/echo`,
+        );
+        const state = document.getElementById("state");
+        const send = document.getElementById("send");
+
+        socket.onopen = () => {
+            state.textContent = "Connected";
+            send.disabled = false;
+        };
+        socket.onclose = () => {
+            state.textContent = "Disconnected";
+            send.disabled = true;
+        };
+        socket.onerror = () => {
+            state.textContent = "Connection error";
+        };
+        socket.onmessage = (event) => {
+            document.getElementById("log").textContent += `Received: ${event.data}\n`;
+        };
+        document.getElementById("form").onsubmit = (event) => {
+            event.preventDefault();
+            if (socket.readyState === WebSocket.OPEN) {
+                socket.send(document.getElementById("message").value);
+            }
+        };
+    </script>
+</html>

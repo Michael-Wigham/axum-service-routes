@@ -1,0 +1,31 @@
+[package]
+name = "openapi-consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+axum = "0.8"
+axum-service-routes = { path = "../../axum-service-routes" }
+utoipa = { version = "6", optional = true }
+utoipa-swagger-ui = { version = "10", features = ["axum", "vendored"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "net"] }
+tower = { version = "0.5", features = ["util"] }
+
+[features]
+default = []
+openapi = ["dep:utoipa", "axum-service-routes/openapi"]
+swagger-ui = ["openapi", "dep:utoipa-swagger-ui"]
+
+[[bin]]
+name = "openapi-consumer"
+path = "src/main.rs"
+
+[[bin]]
+name = "export-openapi"
+path = "src/bin/export-openapi.rs"
+required-features = ["openapi"]
