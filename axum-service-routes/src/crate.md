@@ -54,6 +54,7 @@ The handler must be a safe, non-generic async free function.
 | `name = "users.find"` | Metadata name; defaults to handler identifier |
 | `customize = function` | Transform native MethodRouter before layers |
 | `middleware(...)` | Ordered Tower layers, first listed receives request first |
+| `middleware_with_state(...)` | Ordered layer factories receiving `&AppState` at construction |
 | `openapi(...)` | Explicit Utoipa options, optional feature |
 
 ```rust
@@ -107,19 +108,36 @@ Use direct `cfg`, not `cfg_attr` on controller functions.
 
 ```rust
 # #[cfg(feature = "macros")]
-# {
+# mod example {
 use axum::{Router, extract::State};
 use axum_service_routes::{controller, ServiceRouter};
+
 #[derive(Clone)]
-struct AppState { name: String }
+struct AppState {
+    name: String,
+}
+
 #[controller("/users", state = AppState)]
 mod users {
     use super::*;
+
     #[get("/")]
-    async fn list(State(state): State<AppState>) -> String { state.name }
+    async fn list(State(state): State<AppState>) -> String {
+        state.name
+    }
 }
-let _: Router = Router::<AppState>::new().service(users::controller())
-    .with_state(AppState { name: "users".into() });
+
+# pub fn run() {
+let _: Router = Router::<AppState>::new()
+    .service(users::controller())
+    .with_state(AppState {
+        name: "users".into(),
+    });
+# }
+# }
+# fn main() {
+#     #[cfg(feature = "macros")]
+#     example::run();
 # }
 ```
 

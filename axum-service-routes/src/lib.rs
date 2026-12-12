@@ -7,7 +7,10 @@ extern crate self as axum_service_routes;
 
 use axum::Router;
 
+pub mod stateful;
 pub mod web;
+
+pub use stateful::{StatefulRoute, StatefulRouter, StatefulServiceRouter};
 
 #[cfg(feature = "openapi")]
 pub mod openapi;
@@ -207,3 +210,29 @@ pub mod controller_contracts {}
 #[cfg(feature = "macros")]
 #[doc(hidden)]
 pub mod native_controller_contracts {}
+
+/// Compile-time contracts for construction-time stateful middleware.
+///
+/// A stateful service must not implement the ordinary registration path:
+/// ```compile_fail
+/// use axum::{Router, extract::State, middleware::{self, Next}, extract::Request, response::Response};
+/// use axum_service_routes::{get, ServiceRouter};
+/// #[derive(Clone)] struct AppState;
+/// async fn auth(State(_): State<AppState>, req: Request, next: Next) -> Response { next.run(req).await }
+/// #[get("/", state = AppState, middleware_with_state(|s| middleware::from_fn_with_state(s.clone(), auth)))]
+/// async fn protected() {}
+/// fn main() { let _ = Router::<AppState>::new().service(protected); }
+/// ```
+/// A stateful controller requires a state argument:
+/// ```compile_fail
+/// use axum::{extract::{State, Request}, middleware::{self, Next}, response::Response};
+/// use axum_service_routes::controller;
+/// #[derive(Clone)] struct AppState;
+/// async fn auth(State(_): State<AppState>, req: Request, next: Next) -> Response { next.run(req).await }
+/// #[controller("/api", state = AppState, middleware_with_state(|s| middleware::from_fn_with_state(s.clone(), auth)))]
+/// mod api { use super::*; #[get("/")] async fn index() {} }
+/// fn main() { let _ = api::controller(); }
+/// ```
+#[cfg(feature = "macros")]
+#[doc(hidden)]
+pub mod stateful_middleware_contracts {}

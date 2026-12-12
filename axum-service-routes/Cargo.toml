@@ -42,6 +42,10 @@ required-features = ["macros"]
 name = "controllers"
 required-features = ["macros"]
 
+[[example]]
+name = "stateful_middleware"
+required-features = ["macros"]
+
 [[bench]]
 name = "routing"
 harness = false

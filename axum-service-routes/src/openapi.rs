@@ -14,12 +14,16 @@
 //! ```
 //!
 //! Export calls still construct the router and execute middleware constructors
-//! and customizers. They do not bind a listener or require a state instance.
+//! and customizers. Ordinary routes do not bind a listener or require a state instance.
+//! Stateful configuration can use `stateful::OpenApiCollector` instead to export
+//! without constructing a router or evaluating deferred middleware factories.
 //! Native routes, resource closures, and routes added via `configure_router`
 //! are not automatically documented. Explicit annotations are required; schemas,
 //! security and extractor parameters are not inferred. CONNECT and wildcard paths
 //! are unsupported by these documentation annotations. Implicit HEAD is omitted.
 use utoipa::openapi::{OpenApi, OpenApiBuilder};
+
+pub use crate::stateful::OpenApiCollector;
 
 /// Create an empty OpenAPI document. Applications may supply their own base instead.
 pub fn empty() -> OpenApi {

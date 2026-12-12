@@ -180,6 +180,11 @@ impl<S: Clone + Send + Sync + 'static> Scope<S> {
         self
     }
 
+    /// Bind a deferred child service to construction state, then register it.
+    pub fn service_with_state<R: crate::StatefulRoute<S>>(self, route: R, state: &S) -> Self {
+        self.service(route.bind(state))
+    }
+
     /// Modify the native nested router. Routes added here are not automatically documented.
     pub fn configure_router(mut self, f: impl FnOnce(Router<S>) -> Router<S>) -> Self {
         self.router = f(self.router);
